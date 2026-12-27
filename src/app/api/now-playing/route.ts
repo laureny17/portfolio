@@ -5,6 +5,8 @@
 // (see scripts/spotify-auth.mjs). Without them it reports { configured: false }
 // and the "listening" row stays hidden.
 
+import { memo } from "@/utils/memo";
+
 export const dynamic = "force-dynamic";
 
 export type NowPlaying =
@@ -77,34 +79,40 @@ const json = (body: NowPlaying, maxAge = 30) =>
     },
   });
 
+// Remembered in memory too, so junk like ?x=1 can't force extra Spotify calls
+const loadNowPlaying = memo(async (): Promise<NowPlaying> => {
+  const token = await getAccessToken();
+  if (!token) return { configured: false };
+
+  const headers = { Authorization: `Bearer ${token}` };
+
+  // 204 = nothing playing; podcasts etc. come back with item: null or a non-track type
+  const current = await fetch(CURRENT_URL, { headers, cache: "no-store" });
+  if (current.status === 200) {
+    const data = (await current.json()) as {
+      is_playing: boolean;
+      currently_playing_type: string;
+      item: SpotifyTrack | null;
+    };
+    if (data.is_playing && data.currently_playing_type === "track" && data.item) {
+      return { configured: true, track: toTrack(data.item, true) };
+    }
+  }
+
+  const recent = await fetch(RECENT_URL, { headers, cache: "no-store" });
+  if (recent.ok) {
+    const data = (await recent.json()) as { items: { track: SpotifyTrack }[] };
+    const last = data.items[0]?.track;
+    return { configured: true, track: last ? toTrack(last, false) : null };
+  }
+
+  return { configured: true, track: null };
+}, 30_000, 10_000);
+
 export async function GET() {
   try {
-    const token = await getAccessToken();
-    if (!token) return json({ configured: false }, 3600);
-
-    const headers = { Authorization: `Bearer ${token}` };
-
-    // 204 = nothing playing; podcasts etc. come back with item: null or a non-track type
-    const current = await fetch(CURRENT_URL, { headers, cache: "no-store" });
-    if (current.status === 200) {
-      const data = (await current.json()) as {
-        is_playing: boolean;
-        currently_playing_type: string;
-        item: SpotifyTrack | null;
-      };
-      if (data.is_playing && data.currently_playing_type === "track" && data.item) {
-        return json({ configured: true, track: toTrack(data.item, true) });
-      }
-    }
-
-    const recent = await fetch(RECENT_URL, { headers, cache: "no-store" });
-    if (recent.ok) {
-      const data = (await recent.json()) as { items: { track: SpotifyTrack }[] };
-      const last = data.items[0]?.track;
-      return json({ configured: true, track: last ? toTrack(last, false) : null });
-    }
-
-    return json({ configured: true, track: null });
+    const body = await loadNowPlaying();
+    return json(body, body.configured ? 30 : 3600);
   } catch (error) {
     console.error(error);
     return json({ configured: true, track: null }, 10);
