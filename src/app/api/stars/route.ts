@@ -9,9 +9,10 @@
 //
 // Keeping Redis usage low (free tier: 500k commands/month):
 // - GET is the same for everyone, so it's cached at the CDN; bots refreshing
-//   the page mostly hit the cache, and a miss costs 1 command
-// - POST is rate limited per IP; blocked IPs are remembered in memory, so
-//   repeat offenders cost nothing
+//   the page mostly hit the cache, and a miss costs 1 command. Misses also share
+//   an in-memory copy, so junk like ?x=1 can't force extra reads
+// - POST is rate limited per IP, per minute and per day; blocked IPs are
+//   remembered in memory, so repeat offenders cost nothing
 // - if Redis errors (down, or over quota) both routes answer 503 instead of
 //   throwing, and the client stops retrying
 //
@@ -25,6 +26,7 @@ import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
 import { cookies } from "next/headers";
 import { STAR_PALETTE } from "@/data/star-palette";
+import { memo } from "@/utils/memo";
 
 export const dynamic = "force-dynamic";
 
@@ -41,6 +43,8 @@ const MAX_STARS = 150; // newest 150 are kept; each new star pushes out the olde
 const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // stars expire after 30 days
 const SESSION_COOKIE = "star_session";
 const USED_TTL_SECONDS = 60 * 60 * 24; // bookkeeping cleanup; the cookie itself ends with the session
+
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 const usedKey = (session: string, c: number) => `stars:used:${session}:${c}`;
 
@@ -60,6 +64,16 @@ const getLimiter = (redis: Redis) =>
     prefix: "stars:ratelimit",
   }));
 
+// Clearing cookies resets the one-per-color limit, so also cap each IP per day:
+// room for 10 full visitors, but less than half the jar
+let dailyLimiter: Ratelimit | null = null;
+const getDailyLimiter = (redis: Redis) =>
+  (dailyLimiter ??= new Ratelimit({
+    redis,
+    limiter: Ratelimit.fixedWindow(70, "1 d"),
+    prefix: "stars:daily",
+  }));
+
 const unavailable = () =>
   Response.json({ error: "stars are resting right now" }, { status: 503 });
 
@@ -77,12 +91,15 @@ async function freshStars(redis: Redis) {
   return all.slice(0, all.length - expired).slice(0, MAX_STARS);
 }
 
-export async function GET() {
+const readStars = memo(async () => {
   const redis = getRedis();
-  if (!redis) return Response.json({ enabled: false, stars: [] });
+  return redis ? freshStars(redis) : null;
+}, 15_000);
 
+export async function GET() {
   try {
-    const stars = await freshStars(redis);
+    const stars = await readStars();
+    if (!stars) return Response.json({ enabled: false, stars: [] });
     return Response.json(
       { enabled: true, stars },
       // Same for everyone: let the CDN serve it, refreshing every 15s
@@ -135,7 +152,7 @@ export async function POST(request: Request) {
     // One of each color per session
     const jar = await cookies();
     let session = jar.get(SESSION_COOKIE)?.value;
-    if (!session) {
+    if (!session || !UUID.test(session)) {
       session = crypto.randomUUID();
       // No maxAge/expires: a session cookie, gone when the browser closes
       jar.set(SESSION_COOKIE, session, {
@@ -147,6 +164,13 @@ export async function POST(request: Request) {
     }
     const fresh = await redis.set(usedKey(session, c as number), 1, { nx: true, ex: USED_TTL_SECONDS });
     if (!fresh) return Response.json({ error: "already dropped that color" }, { status: 409 });
+
+    // Checked last so only stars that would really be added count toward the day.
+    // 403, not 429: the client waits and retries on 429
+    const daily = await getDailyLimiter(redis).limit(ip);
+    if (!daily.success) {
+      return Response.json({ error: "that's plenty of stars for today" }, { status: 403 });
+    }
 
     const star: GuestStar = {
       id: crypto.randomUUID(),

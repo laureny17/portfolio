@@ -106,7 +106,7 @@ async function saveStar(star: { x: number; y: number; c: number }) {
         body: JSON.stringify(star),
       });
       if (res.status === 201) return "saved";
-      if (res.status === 503) return "disabled";
+      if (res.status === 503 || res.status === 403) return "disabled"; // down, or daily limit
       if (res.status === 409) return "duplicate";
       if (res.status === 429) {
         const wait = Number(res.headers.get("Retry-After")) || 2;
